@@ -42,6 +42,7 @@ assets/bandeiras/
 *.log
 temp/
 tmp/
+imagens-teste/
 
 # ==========================================
 # Python / Ambientes virtuais
