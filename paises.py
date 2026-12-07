@@ -386,12 +386,42 @@ ALIASES_PAIS: dict[str, str] = {
 }
 
 
+# Aliases para melhorar cobertura semântica no prompt ensemble do StreetCLIP
+ALIASES_PROMPT_CLIP: dict[str, list[str]] = {
+    "Czechia": ["Czechia", "Czech Republic"],
+    "Israel & the West Bank": ["Israel", "West Bank"],
+    "Eswatini": ["Eswatini", "Swaziland"],
+    "United States of America": ["United States", "USA"],
+    "North Macedonia": ["North Macedonia", "Macedonia"],
+    "South Georgia & Sandwich Islands": ["South Georgia", "South Sandwich Islands"],
+    "US Minor Outlying Islands": ["Midway Atoll", "Wake Island"],
+    "British Indian Ocean Territory": ["Diego Garcia", "Chagos Archipelago"],
+}
+
+
 def slug_pais(nome: str) -> str:
+    """Converte o nome de um país para um identificador ASCII seguro para arquivos.
+
+    Args:
+        nome: Nome oficial ou livre do país ou território.
+
+    Returns:
+        String em minúsculas contendo apenas letras ASCII, números e sublinhados.
+    """
     sem_acento = unicodedata.normalize("NFKD", nome).encode("ascii", "ignore").decode("ascii")
     return re.sub(r"[^a-z0-9]+", "_", sem_acento.lower()).strip("_")
 
 
 def normalizar_nome_pais(nome: str) -> str:
+    """Unifica nomes e aliases em português para o nome oficial no GeoGuessr.
+
+    Args:
+        nome: Nome do país informado pelo usuário, scraper ou banco de dados.
+
+    Returns:
+        Nome oficial presente em `PAISES_GEOGUESSR` quando reconhecido, `'Desconhecido'`
+        para entrada vazia, ou o texto limpo original caso não haja correspondência.
+    """
     if not nome:
         return "Desconhecido"
     chave = nome.strip().lower()

@@ -1,8 +1,8 @@
-import io
-import json
+import logging
 import os
 import re
 import time
+from typing import Callable
 import numpy as np
 import ollama
 import torch
@@ -11,139 +11,37 @@ from transformers import AutoModel, AutoProcessor
 
 from database import DB_PATH, carregar_todas_metas, salvar_meta
 from geolocalizador import GeolocalizadorStreetCLIP
+from modelos import Meta, MetaRanqueada, PrevisaoPais, ResultadoAnalise
 from paises import normalizar_nome_pais, slug_pais
+from validacao import META_PADRAO_TAMANHO, validar_imagem_meta
+from visao_utils import (
+    extrair_tensor,
+    gerar_recortes_siglip,
+    normalizar_vetor,
+    preparar_imagem_ollama,
+    salvar_npz_atomico,
+    selecionar_dispositivo,
+    zscore,
+)
+
+logger = logging.getLogger(__name__)
 
 INDICE_PATH = "indice_siglip.npz"
 MODELO_SIGLIP_PADRAO = "google/siglip-base-patch16-384"
 
-# Pesos da Solução 1: priorizar descrição textual (objeto do meta) sobre foto inteira
 PESO_SIGLIP_TEXTO = 0.80
 PESO_SIGLIP_IMAGEM = 0.20
-
-# Limite mínimo de confiança (0..100) para o VLM confirmar um meta
 VLM_CONFIANCA_MINIMA = 50
-
-# Limites de validação de imagem
-CENA_MIN_W, CENA_MIN_H = 200, 150
-CENA_MAX_W, CENA_MAX_H = 7680, 4320
-CENA_MAX_MB = 20
-
-META_MIN_W, META_MIN_H = 120, 120
-META_MAX_W, META_MAX_H = 4096, 4096
-META_MAX_MB = 10
-META_PADRAO_TAMANHO = (600, 338)  # 16:9, igual às figuras coletadas do Plonk It
-
-EXTENSOES_VALIDAS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
-
-
-def extrair_tensor(saida):
-    """Compatível com Transformers v4 e v5."""
-    if isinstance(saida, torch.Tensor):
-        return saida
-    if hasattr(saida, "pooler_output") and saida.pooler_output is not None:
-        return saida.pooler_output
-    if hasattr(saida, "image_embeds") and saida.image_embeds is not None:
-        return saida.image_embeds
-    if hasattr(saida, "text_embeds") and saida.text_embeds is not None:
-        return saida.text_embeds
-    return saida[0]
-
-
-def normalizar_vetor(vetor: np.ndarray) -> np.ndarray:
-    norma = np.linalg.norm(vetor, axis=-1, keepdims=True)
-    return vetor / np.clip(norma, 1e-12, None)
-
-
-def zscore(valores: np.ndarray, mascara: np.ndarray | None = None) -> np.ndarray:
-    resultado = np.zeros_like(valores, dtype=np.float32)
-    if mascara is None:
-        mascara = np.ones_like(valores, dtype=bool)
-    validos = valores[mascara]
-    if validos.size == 0:
-        return resultado
-    media = float(np.mean(validos))
-    desvio = float(np.std(validos))
-    if desvio < 1e-8:
-        return resultado
-    resultado[mascara] = (validos - media) / desvio
-    return resultado
-
-
-def validar_imagem(
-    caminho: str,
-    min_w: int,
-    min_h: int,
-    max_w: int,
-    max_h: int,
-    max_mb: int,
-) -> tuple[bool, str, tuple[int, int] | None]:
-    if not caminho or not os.path.exists(caminho):
-        return False, "Arquivo não encontrado.", None
-
-    ext = os.path.splitext(caminho)[1].lower()
-    if ext not in EXTENSOES_VALIDAS:
-        return False, f"Formato não suportado ({ext}). Use PNG, JPG, WEBP ou BMP.", None
-
-    tamanho_mb = os.path.getsize(caminho) / (1024 * 1024)
-    if tamanho_mb > max_mb:
-        return False, f"Imagem muito pesada ({tamanho_mb:.1f} MB). Limite máximo: {max_mb} MB.", None
-
-    try:
-        with Image.open(caminho) as img:
-            w, h = img.size
-            img.verify()
-    except Exception:
-        return False, "Arquivo de imagem corrompido ou inválido.", None
-
-    if w < min_w or h < min_h:
-        return (
-            False,
-            f"Imagem muito pequena ({w}×{h}px). Mínimo permitido: {min_w}×{min_h}px.",
-            (w, h),
-        )
-    if w > max_w or h > max_h:
-        return (
-            False,
-            f"Imagem muito grande ({w}×{h}px). Máximo permitido: {max_w}×{max_h}px.",
-            (w, h),
-        )
-
-    return True, "OK", (w, h)
-
-
-def validar_imagem_cena(caminho: str) -> tuple[bool, str, tuple[int, int] | None]:
-    return validar_imagem(caminho, CENA_MIN_W, CENA_MIN_H, CENA_MAX_W, CENA_MAX_H, CENA_MAX_MB)
-
-
-def validar_imagem_meta(caminho: str) -> tuple[bool, str, tuple[int, int] | None]:
-    return validar_imagem(caminho, META_MIN_W, META_MIN_H, META_MAX_W, META_MAX_H, META_MAX_MB)
-
-
-def gerar_recortes(img: Image.Image) -> list[Image.Image]:
-    w, h = img.size
-    mx, my = w // 2, h // 2
-    cx1, cx2 = int(w * 0.2), int(w * 0.8)
-    cy1, cy2 = int(h * 0.2), int(h * 0.8)
-    return [
-        img,
-        img.crop((0, 0, mx, my)),
-        img.crop((mx, 0, w, my)),
-        img.crop((0, my, mx, h)),
-        img.crop((mx, my, w, h)),
-        img.crop((cx1, cy1, cx2, cy2)),
-    ]
-
-
-def preparar_imagem_ollama(img: Image.Image, max_lado: int = 640) -> bytes:
-    copia = img.copy()
-    copia.thumbnail((max_lado, max_lado), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    copia.save(buf, format="JPEG", quality=88)
-    return buf.getvalue()
+SIGLIP_SCORE_MINIMO = 0.0
 
 
 def detectar_modelo_ollama() -> str | None:
-    """Prefere qwen3-vl:2b-instruct se disponível, depois qwen2.5vl:3b, gemma3:4b, qwen3-vl:2b."""
+    """Detecta um modelo multimodal instalado no Ollama local por ordem de preferência.
+
+    Returns:
+        Nome do modelo encontrado ou None caso o servidor Ollama não responda ou
+        não possua modelos instalados.
+    """
     try:
         lista = ollama.list()
         modelos = lista.get("models", []) if isinstance(lista, dict) else getattr(lista, "models", [])
@@ -158,55 +56,79 @@ def detectar_modelo_ollama() -> str | None:
                 if n == pref or n.startswith(pref):
                     return n
         return nomes[0] if nomes else None
-    except Exception:
+    except (OSError, ConnectionError, RuntimeError, ValueError) as exc:
+        logger.warning("Não foi possível consultar modelos do Ollama: %s", exc)
         return None
 
 
 class MotorGeoMeta:
-    """
-    Pipeline Híbrido (Caminho B):
-    1. StreetCLIP prevê a probabilidade entre TODOS os 139 países do GeoGuessr.
-    2. SigLIP busca metas locais filtrando apenas pelos Top países previstos pelo StreetCLIP.
-    3. VLM (Ollama) verifica visualmente os metas candidatos e descarta falsos positivos.
+    """Pipeline híbrido para geolocalização e recuperação de metas visuais do GeoGuessr.
+
+    Combina StreetCLIP para prever probabilidades entre os 139 territórios, SigLIP
+    multi-recorte restrito aos países previstos e verificação visual opcional via VLM local.
+
+    Attributes:
+        db_path: Caminho do banco SQLite contendo as metas.
+        indice_path: Caminho do arquivo `.npz` com embeddings pré-computados do SigLIP.
+        modelo_siglip: Identificador Hugging Face do modelo SigLIP utilizado.
+        geolocalizador: Instância de `GeolocalizadorStreetCLIP`.
+        device: Dispositivo de inferência (`cuda` ou `cpu`).
+        dtype: Precisão numérica utilizada na inferência SigLIP.
     """
 
-    def __init__(self, db_path: str = DB_PATH, indice_path: str = INDICE_PATH):
+    def __init__(self, db_path: str = DB_PATH, indice_path: str = INDICE_PATH) -> None:
+        """Inicializa o motor híbrido sem carregar pesos na memória até o primeiro uso.
+
+        Args:
+            db_path: Caminho do banco SQLite de metas.
+            indice_path: Caminho do índice vetorial `.npz` das metas.
+        """
         self.db_path = db_path
         self.indice_path = indice_path
         self.modelo_siglip = MODELO_SIGLIP_PADRAO
         self.geolocalizador = GeolocalizadorStreetCLIP()
         self.processor = None
         self.model = None
+        self.device: torch.device = selecionar_dispositivo()
+        self.dtype: torch.dtype = torch.float16 if self.device.type == "cuda" else torch.float32
         self.ids: np.ndarray | None = None
         self.emb_texto: np.ndarray | None = None
         self.emb_imagem: np.ndarray | None = None
         self.tem_imagem: np.ndarray | None = None
-        self.metas: list[dict] = []
+        self.metas: list[Meta] = []
         self._carregado = False
 
     def esta_carregado(self) -> bool:
+        """Indica se StreetCLIP, banco local, índice e SigLIP já foram carregados.
+
+        Returns:
+            True após a conclusão de `carregar`.
+        """
         return self._carregado
 
-    def carregar(self, callback_status=None):
+    def carregar(self, callback_status: Callable[[str], None] | None = None) -> None:
+        """Carrega o geolocalizador, o índice local de metas e o modelo SigLIP.
+
+        Args:
+            callback_status: Função opcional para reportar etapas do carregamento.
+        """
         if self._carregado:
             return
 
-        # 1. Carrega StreetCLIP (139 países)
         self.geolocalizador.carregar(callback_status=callback_status)
 
-        # 2. Carrega banco e índice SigLIP de metas
         if callback_status:
             callback_status("Carregando índice local de metas...")
 
         por_id = carregar_todas_metas(self.db_path)
 
         if os.path.exists(self.indice_path):
-            dados = np.load(self.indice_path, allow_pickle=False)
-            self.modelo_siglip = str(dados["modelo"])
-            ids_brutos = dados["ids"]
-            emb_txt_bruto = dados["emb_texto"]
-            emb_img_bruto = dados["emb_imagem"]
-            tem_img_bruto = dados["tem_imagem"]
+            with np.load(self.indice_path, allow_pickle=False) as dados:
+                self.modelo_siglip = str(dados["modelo"])
+                ids_brutos = dados["ids"]
+                emb_txt_bruto = dados["emb_texto"]
+                emb_img_bruto = dados["emb_imagem"]
+                tem_img_bruto = dados["tem_imagem"]
 
             indices_validos = [i for i, mid in enumerate(ids_brutos) if int(mid) in por_id]
             self.ids = ids_brutos[indices_validos].astype(np.int32)
@@ -222,146 +144,152 @@ class MotorGeoMeta:
             self.metas = []
 
         if callback_status:
-            callback_status("Carregando modelo SigLIP na CPU...")
+            callback_status(f"Carregando modelo SigLIP ({self.device.type.upper()})...")
 
         self.processor = AutoProcessor.from_pretrained(self.modelo_siglip)
         self.model = AutoModel.from_pretrained(self.modelo_siglip)
+        self.model.to(device=self.device, dtype=self.dtype)
         self.model.eval()
         self._carregado = True
 
+    def _mover_inputs(self, inputs: dict) -> dict[str, torch.Tensor]:
+        """Move tensores de entrada do SigLIP para o dispositivo e dtype configurados.
+
+        Args:
+            inputs: Dicionário de tensores produzido pelo `AutoProcessor`.
+
+        Returns:
+            Dicionário com tensores alocados no dispositivo do modelo.
+        """
+        return {
+            chave: (
+                valor.to(device=self.device, dtype=self.dtype)
+                if valor.is_floating_point()
+                else valor.to(device=self.device)
+            )
+            for chave, valor in inputs.items()
+        }
+
     def _codificar_texto(self, texto: str) -> np.ndarray:
+        """Gera embedding L2-normalizado de um texto descritivo via SigLIP.
+
+        Args:
+            texto: Descrição textual da meta.
+
+        Returns:
+            Vetor `float32` normalizado.
+        """
+        assert self.processor is not None and self.model is not None
         inputs = self.processor(
             text=[texto],
             padding="max_length",
             truncation=True,
             return_tensors="pt",
         )
-        with torch.no_grad():
-            feat = extrair_tensor(self.model.get_text_features(**inputs))
-        return normalizar_vetor(feat.cpu().numpy().astype(np.float32))[0]
+        inputs_dev = self._mover_inputs(inputs)
+        with torch.inference_mode():
+            feat = extrair_tensor(self.model.get_text_features(**inputs_dev))
+        return normalizar_vetor(feat.float().cpu().numpy().astype(np.float32))[0]
 
     def _codificar_imagens(self, imagens: list[Image.Image]) -> np.ndarray:
+        """Gera embeddings L2-normalizados para um lote de imagens via SigLIP.
+
+        Args:
+            imagens: Lista de imagens PIL a codificar.
+
+        Returns:
+            Matriz `float32` onde cada linha corresponde a uma imagem normalizada.
+        """
+        assert self.processor is not None and self.model is not None
         inputs = self.processor(images=imagens, return_tensors="pt")
-        with torch.no_grad():
-            feat = extrair_tensor(self.model.get_image_features(**inputs))
-        return normalizar_vetor(feat.cpu().numpy().astype(np.float32))
+        inputs_dev = self._mover_inputs(inputs)
+        with torch.inference_mode():
+            feat = extrair_tensor(self.model.get_image_features(**inputs_dev))
+        return normalizar_vetor(feat.float().cpu().numpy().astype(np.float32))
 
     def analisar_imagem(
         self,
         caminho_imagem: str,
         top_k: int = 12,
-        usar_vlm: bool = True,
-        callback_status=None,
-    ) -> dict:
+        usar_vlm: bool = False,
+        usar_multiview: bool = True,
+        remover_hud: bool = True,
+        callback_status: Callable[[str], None] | None = None,
+    ) -> ResultadoAnalise:
+        """Executa o pipeline completo de identificação de país e busca de metas.
+
+        Mantém operação 100% offline por padrão (`usar_vlm=False`), utilizando o
+        StreetCLIP multi-view para restringir os países candidatos antes da busca
+        semântica e visual no índice local do SigLIP.
+
+        Args:
+            caminho_imagem: Caminho da imagem/captura a analisar.
+            top_k: Quantidade máxima de metas candidatas selecionadas pelo SigLIP.
+            usar_vlm: Se True, aciona um VLM local via Ollama para filtrar falsos positivos.
+            usar_multiview: Ativa agregação multi-view no StreetCLIP.
+            remover_hud: Ativa aparo suave de HUD em capturas widescreen no StreetCLIP.
+            callback_status: Função opcional para atualizar progresso durante a execução.
+
+        Returns:
+            Instância de `ResultadoAnalise` com países previstos, metas e métricas.
+        """
         if not self._carregado:
             self.carregar(callback_status=callback_status)
 
         t0 = time.time()
-        img = Image.open(caminho_imagem).convert("RGB")
+        with Image.open(caminho_imagem) as arquivo_img:
+            img = arquivo_img.convert("RGB")
 
-        # ------------------------------------------------------------------
-        # ETAPA 1: Geolocalização global nos 139 países via StreetCLIP
-        # ------------------------------------------------------------------
         if callback_status:
             callback_status("Identificando país entre os 139 territórios (StreetCLIP)...")
 
-        paises_streetclip = self.geolocalizador.prever_paises(img, top_n=5)
+        paises_streetclip = self.geolocalizador.prever_paises(
+            img,
+            top_n=5,
+            usar_multiview=usar_multiview,
+            remover_hud=remover_hud,
+        )
 
-        # Seleciona os Top 3 países (ou apenas Top 1-2 se o 1º tiver certeza muito alta)
-        paises_alvo: list[str] = []
-        if paises_streetclip:
-            paises_alvo.append(paises_streetclip[0][0])
-            for nome_p, pct_p in paises_streetclip[1:3]:
-                if pct_p >= 5.0:
-                    paises_alvo.append(nome_p)
+        paises_alvo = self._selecionar_paises_alvo(paises_streetclip)
         conjunto_alvos = set(paises_alvo)
 
-        # Filtra índices do banco local apenas para os países previstos pelo StreetCLIP
         indices_permitidos = [
             i
             for i, m in enumerate(self.metas)
-            if normalizar_nome_pais(m["pais"]) in conjunto_alvos
+            if normalizar_nome_pais(m.pais) in conjunto_alvos
         ]
 
-        # Se nenhum dos países previstos tiver metas cadastrados no banco ainda, não inventa metas de outro país
         if not indices_permitidos:
-            paises_txt = ", ".join(f"{n} ({p:.1f}%)" for n, p in paises_streetclip[:3])
+            paises_txt = ", ".join(f"{p.pais} ({p.confianca_pct:.1f}%)" for p in paises_streetclip[:3])
             aviso = (
                 f"StreetCLIP identificou: {paises_txt}.\n\n"
                 "Ainda não há metas cadastrados no banco local para esse(s) país(es). "
-                "Você pode cadastrá-los na aba 'Adicionar Meta' ou raspar esses países depois."
+                "Você pode cadastrá-los manualmente ou executar o scraper para esses países."
             )
-            return {
-                "paises": paises_streetclip,
-                "paises_alvo_metas": paises_alvo,
-                "metas": [],
-                "metas_descartadas": [],
-                "vlm_filtrou": False,
-                "sem_metas_no_banco": True,
-                "analise_vlm": aviso,
-                "modelo_vlm": None,
-                "tempo_s": round(time.time() - t0, 1),
-            }
+            return ResultadoAnalise(
+                paises=paises_streetclip,
+                paises_alvo_metas=paises_alvo,
+                sem_metas_no_banco=True,
+                analise_vlm=aviso,
+                tempo_s=round(time.time() - t0, 1),
+            )
 
-        # ------------------------------------------------------------------
-        # ETAPA 2: Busca de metas com SigLIP restrita aos países previstos
-        # ------------------------------------------------------------------
         if callback_status:
             nomes_str = ", ".join(paises_alvo)
             callback_status(f"Buscando metas de {nomes_str} (SigLIP)...")
 
-        recortes = gerar_recortes(img)
-        vecs_img = self._codificar_imagens(recortes)
-
-        idx_arr = np.array(indices_permitidos, dtype=np.int32)
-        sub_emb_txt = self.emb_texto[idx_arr]
-        sub_emb_img = self.emb_imagem[idx_arr]
-        sub_tem_img = self.tem_imagem[idx_arr]
-
-        sims_img_txt = vecs_img @ sub_emb_txt.T
-        bruto_img_txt = 0.35 * sims_img_txt[0] + 0.65 * np.max(sims_img_txt[1:], axis=0)
-        z_img_txt = zscore(bruto_img_txt)
-
-        sims_img_img = vecs_img @ sub_emb_img.T
-        bruto_img_img = 0.35 * sims_img_img[0] + 0.65 * np.max(sims_img_img[1:], axis=0)
-        z_img_img = zscore(bruto_img_img, mascara=sub_tem_img)
-
-        score_sub = PESO_SIGLIP_TEXTO * z_img_txt + PESO_SIGLIP_IMAGEM * z_img_img
-
-        # Pequeno bônus proporcional à probabilidade do país dada pelo StreetCLIP
-        mapa_prob = dict(paises_streetclip)
-        bonus_pais = np.array(
-            [mapa_prob.get(normalizar_nome_pais(self.metas[int(i)]["pais"]), 0.0) / 100.0 for i in idx_arr],
-            dtype=np.float32,
+        candidatas = self._ranquear_metas_siglip(
+            img=img,
+            indices_permitidos=indices_permitidos,
+            paises_streetclip=paises_streetclip,
+            top_k=top_k,
         )
-        score_final = score_sub + 0.35 * bonus_pais
 
-        ordem_sub = np.argsort(score_final)[::-1]
-        top_sub = ordem_sub[: min(top_k, len(ordem_sub))]
-
-        max_sc = float(score_final[top_sub[0]]) if len(top_sub) > 0 else 1.0
-        min_sc = float(score_final[top_sub[-1]]) if len(top_sub) > 0 else 0.0
-        span = max(max_sc - min_sc, 1e-6)
-
-        candidatas = []
-        for rank, pos in enumerate(top_sub, start=1):
-            idx_global = int(idx_arr[int(pos)])
-            m = dict(self.metas[idx_global])
-            m["pais_normalizado"] = normalizar_nome_pais(m["pais"])
-            m["rank"] = rank
-            m["score"] = float(score_final[int(pos)])
-            rel = 40.0 + 55.0 * ((m["score"] - min_sc) / span)
-            m["relevancia_pct"] = round(float(np.clip(rel, 0.1, 99.9)), 1)
-            candidatas.append(m)
-
-        # ------------------------------------------------------------------
-        # ETAPA 3: Filtro visual rigoroso com VLM (Ollama na GTX 1650)
-        # ------------------------------------------------------------------
         analise_vlm = ""
         modelo_vlm_usado = None
         vlm_filtrou = False
         metas_finais = candidatas
-        metas_descartadas = []
+        metas_descartadas: list[MetaRanqueada] = []
 
         if usar_vlm and candidatas:
             modelo_vlm_usado = detectar_modelo_ollama()
@@ -380,26 +308,141 @@ class MotorGeoMeta:
                         analise_vlm = veredito["resumo_texto"]
                     else:
                         analise_vlm = "(O VLM não retornou resposta estruturada; exibindo metas do SigLIP.)"
-                except Exception as e:
-                    analise_vlm = f"(Ollama indisponível no momento: {e})"
+                except (OSError, ConnectionError, RuntimeError, ValueError) as exc:
+                    logger.warning("Falha ao consultar VLM no Ollama: %s", exc)
+                    analise_vlm = "(Ollama indisponível no momento; exibindo metas do SigLIP.)"
             else:
                 analise_vlm = "(Nenhum modelo de visão encontrado no Ollama; exibindo metas do SigLIP.)"
 
-        return {
-            "paises": paises_streetclip,
-            "paises_alvo_metas": paises_alvo,
-            "metas": metas_finais,
-            "metas_descartadas": metas_descartadas,
-            "vlm_filtrou": vlm_filtrou,
-            "sem_metas_no_banco": False,
-            "analise_vlm": analise_vlm,
-            "modelo_vlm": modelo_vlm_usado,
-            "tempo_s": round(time.time() - t0, 1),
-        }
+        return ResultadoAnalise(
+            paises=paises_streetclip,
+            paises_alvo_metas=paises_alvo,
+            metas=metas_finais,
+            metas_descartadas=metas_descartadas,
+            vlm_filtrou=vlm_filtrou,
+            sem_metas_no_banco=False,
+            analise_vlm=analise_vlm,
+            modelo_vlm=modelo_vlm_usado,
+            tempo_s=round(time.time() - t0, 1),
+        )
 
-    def _filtrar_com_vlm(self, modelo: str, imagem_bytes: bytes, candidatas: list[dict]) -> dict | None:
+    @staticmethod
+    def _selecionar_paises_alvo(paises_streetclip: list[PrevisaoPais]) -> list[str]:
+        """Seleciona o país líder e eventuais secundários relevantes para filtrar metas.
+
+        Args:
+            paises_streetclip: Previsões ordenadas do StreetCLIP.
+
+        Returns:
+            Lista contendo o Top 1 e até dois países adicionais com confiança >= 5.0%.
+        """
+        if not paises_streetclip:
+            return []
+        alvos = [paises_streetclip[0].pais]
+        for prev in paises_streetclip[1:3]:
+            if prev.confianca_pct >= 5.0:
+                alvos.append(prev.pais)
+        return alvos
+
+    def _ranquear_metas_siglip(
+        self,
+        img: Image.Image,
+        indices_permitidos: list[int],
+        paises_streetclip: list[PrevisaoPais],
+        top_k: int,
+    ) -> list[MetaRanqueada]:
+        """Ranqueia metas dos países filtrados combinando similaridade texto e imagem.
+
+        Args:
+            img: Imagem PIL da cena.
+            indices_permitidos: Índices no cache pertencentes aos países-alvo.
+            paises_streetclip: Previsões do StreetCLIP usadas para bônus ponderado.
+            top_k: Limite máximo de metas candidatas retornadas.
+
+        Returns:
+            Lista ordenada de `MetaRanqueada`.
+        """
+        assert self.emb_texto is not None and self.emb_imagem is not None and self.tem_imagem is not None
+
+        recortes = gerar_recortes_siglip(img)
+        vecs_img = self._codificar_imagens(recortes)
+
+        idx_arr = np.array(indices_permitidos, dtype=np.int32)
+        sub_emb_txt = self.emb_texto[idx_arr]
+        sub_emb_img = self.emb_imagem[idx_arr]
+        sub_tem_img = self.tem_imagem[idx_arr]
+
+        sims_img_txt = vecs_img @ sub_emb_txt.T
+        bruto_img_txt = 0.35 * sims_img_txt[0] + 0.65 * np.max(sims_img_txt[1:], axis=0)
+        z_img_txt = zscore(bruto_img_txt)
+
+        sims_img_img = vecs_img @ sub_emb_img.T
+        bruto_img_img = 0.35 * sims_img_img[0] + 0.65 * np.max(sims_img_img[1:], axis=0)
+        z_img_img = zscore(bruto_img_img, mascara=sub_tem_img)
+
+        score_sub = PESO_SIGLIP_TEXTO * z_img_txt + PESO_SIGLIP_IMAGEM * z_img_img
+
+        mapa_prob = {p.pais: p.confianca_pct for p in paises_streetclip}
+        bonus_pais = np.array(
+            [mapa_prob.get(normalizar_nome_pais(self.metas[int(i)].pais), 0.0) / 100.0 for i in idx_arr],
+            dtype=np.float32,
+        )
+        score_final = score_sub + 0.35 * bonus_pais
+
+        ordem_sub = np.argsort(score_final)[::-1]
+        filtrados = [pos for pos in ordem_sub if float(score_final[int(pos)]) >= SIGLIP_SCORE_MINIMO]
+        if not filtrados and len(ordem_sub) > 0:
+            filtrados = [ordem_sub[0]]
+        top_sub = np.array(filtrados[: min(top_k, len(filtrados))], dtype=np.int32)
+
+        max_sc = float(score_final[top_sub[0]]) if len(top_sub) > 0 else 1.0
+        min_sc = float(score_final[top_sub[-1]]) if len(top_sub) > 0 else 0.0
+        span = max(max_sc - min_sc, 1e-6)
+
+        candidatas: list[MetaRanqueada] = []
+        for rank, pos in enumerate(top_sub, start=1):
+            idx_global = int(idx_arr[int(pos)])
+            m = self.metas[idx_global]
+            sc = float(score_final[int(pos)])
+            rel = 40.0 + 55.0 * ((sc - min_sc) / span)
+            candidatas.append(
+                MetaRanqueada(
+                    id=m.id,
+                    pais=m.pais,
+                    pais_normalizado=normalizar_nome_pais(m.pais),
+                    regiao=m.regiao,
+                    categoria=m.categoria,
+                    descricao=m.descricao,
+                    imagem_local=m.imagem_local,
+                    fonte_url=m.fonte_url,
+                    titulo=m.titulo,
+                    origem=m.origem,
+                    rank=rank,
+                    score=sc,
+                    relevancia_pct=round(float(np.clip(rel, 0.1, 99.9)), 1),
+                )
+            )
+        return candidatas
+
+    def _filtrar_com_vlm(
+        self,
+        modelo: str,
+        imagem_bytes: bytes,
+        candidatas: list[MetaRanqueada],
+    ) -> dict | None:
+        """Consulta o VLM local para confirmar ou descartar visualmente as metas candidatas.
+
+        Args:
+            modelo: Nome do modelo Ollama multimodal.
+            imagem_bytes: Imagem codificada em JPEG.
+            candidatas: Metas ranqueadas pelo SigLIP para verificação.
+
+        Returns:
+            Dicionário com chaves `'confirmadas'`, `'descartadas'` e `'resumo_texto'`, ou
+            None se a resposta do modelo não puder ser interpretada.
+        """
         lista_txt = "\n".join(
-            f"{i}. ({c['pais_normalizado']}) {c['descricao'][:150]}"
+            f"{i}. ({c.pais_normalizado}) {c.descricao[:150]}"
             for i, c in enumerate(candidatas, start=1)
         )
 
@@ -428,6 +471,73 @@ class MotorGeoMeta:
         if not bruto:
             return None
 
+        obs, por_indice = self._interpretar_resposta_vlm(bruto)
+        if not por_indice:
+            return None
+
+        confirmadas: list[MetaRanqueada] = []
+        descartadas: list[MetaRanqueada] = []
+
+        for i, cand in enumerate(candidatas, start=1):
+            if i in por_indice:
+                presente, conf, motivo = por_indice[i]
+                ok = presente and conf >= VLM_CONFIANCA_MINIMA
+            else:
+                ok = False
+                conf = 0.0
+                motivo = "Detalhe específico não visível na imagem."
+
+            item = MetaRanqueada(
+                id=cand.id,
+                pais=cand.pais,
+                pais_normalizado=cand.pais_normalizado,
+                regiao=cand.regiao,
+                categoria=cand.categoria,
+                descricao=cand.descricao,
+                imagem_local=cand.imagem_local,
+                fonte_url=cand.fonte_url,
+                titulo=cand.titulo,
+                origem=cand.origem,
+                rank=cand.rank,
+                score=cand.score,
+                relevancia_pct=round(float(np.clip(conf, 0.1, 99.9)), 1) if ok else cand.relevancia_pct,
+                vlm_confirmado=ok,
+                vlm_confianca=round(conf, 1),
+                vlm_motivo=motivo or ("Confirmado visualmente na imagem." if ok else "Não visível na imagem."),
+            )
+
+            if ok:
+                confirmadas.append(item)
+            else:
+                descartadas.append(item)
+
+        confirmadas.sort(key=lambda x: (x.vlm_confianca or 0.0, x.score), reverse=True)
+
+        linhas_resumo = []
+        if obs:
+            linhas_resumo.append(f"O que a IA viu na imagem:\n{obs}")
+        linhas_resumo.append(
+            f"\nFiltro visual ({modelo}): {len(confirmadas)} meta(s) confirmado(s), "
+            f"{len(descartadas)} descartado(s) por não aparecerem na cena."
+        )
+
+        return {
+            "confirmadas": confirmadas,
+            "descartadas": descartadas,
+            "resumo_texto": "\n".join(linhas_resumo),
+        }
+
+    @staticmethod
+    def _interpretar_resposta_vlm(bruto: str) -> tuple[str, dict[int, tuple[bool, float, str]]]:
+        """Extrai observação geral e veredictos numerados da resposta textual do VLM.
+
+        Args:
+            bruto: Texto completo retornado pelo modelo Ollama.
+
+        Returns:
+            Tupla `(observacao, veredictos_por_indice)` onde cada veredicto traz
+            `(presente, confianca, motivo)`.
+        """
         obs = ""
         por_indice: dict[int, tuple[bool, float, str]] = {}
 
@@ -448,8 +558,7 @@ class MotorGeoMeta:
                 continue
 
             idx = int(m.group(1))
-            veredicto_str = m.group(2).upper()
-            presente = veredicto_str in ("SIM", "YES")
+            presente = m.group(2).upper() in ("SIM", "YES")
             resto = m.group(3).strip().lstrip("|:- ")
 
             conf = 80.0 if presente else 0.0
@@ -473,47 +582,7 @@ class MotorGeoMeta:
             conf = float(np.clip(conf, 0.0, 99.9))
             por_indice[idx] = (presente, conf, motivo)
 
-        if not por_indice:
-            return None
-
-        confirmadas = []
-        descartadas = []
-
-        for i, cand in enumerate(candidatas, start=1):
-            item = dict(cand)
-            if i in por_indice:
-                presente, conf, motivo = por_indice[i]
-                ok = presente and conf >= VLM_CONFIANCA_MINIMA
-            else:
-                ok = False
-                conf = 0.0
-                motivo = "Detalhe específico não visível na imagem."
-
-            item["vlm_confirmado"] = ok
-            item["vlm_confianca"] = round(conf, 1)
-            item["vlm_motivo"] = motivo or ("Confirmado visualmente na imagem." if ok else "Não visível na imagem.")
-
-            if ok:
-                item["relevancia_pct"] = round(float(np.clip(conf, 0.1, 99.9)), 1)
-                confirmadas.append(item)
-            else:
-                descartadas.append(item)
-
-        confirmadas.sort(key=lambda x: (x["vlm_confianca"], x["score"]), reverse=True)
-
-        linhas_resumo = []
-        if obs:
-            linhas_resumo.append(f"O que a IA viu na imagem:\n{obs}")
-        linhas_resumo.append(
-            f"\nFiltro visual ({modelo}): {len(confirmadas)} meta(s) confirmado(s), "
-            f"{len(descartadas)} descartado(s) por não aparecerem na cena."
-        )
-
-        return {
-            "confirmadas": confirmadas,
-            "descartadas": descartadas,
-            "resumo_texto": "\n".join(linhas_resumo),
-        }
+        return obs, por_indice
 
     def adicionar_meta_manual(
         self,
@@ -522,8 +591,24 @@ class MotorGeoMeta:
         categoria: str,
         descricao: str,
         caminho_imagem_origem: str,
-        callback_status=None,
-    ) -> dict:
+        callback_status: Callable[[str], None] | None = None,
+    ) -> Meta:
+        """Valida, padroniza, salva no SQLite e indexa incrementalmente uma meta manual.
+
+        Args:
+            nome: Título curto identificador da meta.
+            pais: País associado à meta.
+            categoria: Categoria padronizada da pista.
+            descricao: Descrição detalhada da pista visual.
+            caminho_imagem_origem: Caminho da imagem de referência escolhida pelo usuário.
+            callback_status: Função opcional para reportar progresso.
+
+        Returns:
+            Instância de `Meta` recém-salva e indexada.
+
+        Raises:
+            ValueError: Se a imagem de referência falhar na validação de tamanho ou formato.
+        """
         if not self._carregado:
             self.carregar(callback_status=callback_status)
 
@@ -539,7 +624,8 @@ class MotorGeoMeta:
         nome_arq = f"{slug_pais(pais)}_{int(time.time() * 1000)}.png"
         caminho_local = os.path.join(pasta_destino, nome_arq)
 
-        img = Image.open(caminho_imagem_origem).convert("RGB")
+        with Image.open(caminho_imagem_origem) as arquivo_img:
+            img = arquivo_img.convert("RGB")
         img_norm = ImageOps.fit(img, META_PADRAO_TAMANHO, method=Image.Resampling.LANCZOS)
         img_norm.save(caminho_local, format="PNG")
 
@@ -563,17 +649,22 @@ class MotorGeoMeta:
         vec_txt = self._codificar_texto(texto_para_indexar)
         vec_img = self._codificar_imagens([img_norm])[0]
 
-        meta_obj = {
-            "id": novo_id,
-            "pais": pais,
-            "regiao": None,
-            "categoria": categoria,
-            "descricao": descricao,
-            "imagem_local": caminho_local,
-            "fonte_url": "manual",
-            "titulo": nome,
-            "origem": "manual",
-        }
+        meta_obj = Meta(
+            id=novo_id,
+            pais=pais,
+            regiao=None,
+            categoria=categoria,
+            descricao=descricao,
+            imagem_local=caminho_local,
+            fonte_url="manual",
+            titulo=nome,
+            origem="manual",
+        )
+
+        assert self.ids is not None
+        assert self.emb_texto is not None
+        assert self.emb_imagem is not None
+        assert self.tem_imagem is not None
 
         if len(self.metas) == 0:
             self.ids = np.array([novo_id], dtype=np.int32)
@@ -588,7 +679,7 @@ class MotorGeoMeta:
 
         self.metas.append(meta_obj)
 
-        np.savez_compressed(
+        salvar_npz_atomico(
             self.indice_path,
             modelo=np.array(self.modelo_siglip),
             ids=self.ids,
