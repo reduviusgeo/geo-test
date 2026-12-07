@@ -1,0 +1,11 @@
+PySide6
+torch
+transformers
+pillow
+numpy
+requests
+ollama
+sentencepiece
+protobuf
+beautifulsoup4
+playwright

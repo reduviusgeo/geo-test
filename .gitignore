@@ -1,0 +1,65 @@
+# ==========================================
+# Dados sensíveis, credenciais e segredos
+# ==========================================
+.env
+.env.*
+*.key
+*.pem
+*secret*
+*token*
+credentials*.json
+
+# ==========================================
+# Banco de dados local e dados raspados
+# (gerados localmente pelo scraper/app)
+# ==========================================
+metas.db
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+imagens/
+assets/bandeiras/
+
+# ==========================================
+# Índices e caches de modelos (gerados automaticamente)
+# ==========================================
+*.npz
+*.npy
+*.faiss
+*.index
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.gguf
+*.onnx
+
+# ==========================================
+# Prints e arquivos temporários de teste
+# ==========================================
+*.tmp
+*.log
+temp/
+tmp/
+
+# ==========================================
+# Python / Ambientes virtuais
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# ==========================================
+# Windows e IDEs (evita vazar caminhos locais em .lnk)
+# ==========================================
+*.lnk
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
