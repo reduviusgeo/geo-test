@@ -65,6 +65,8 @@ def avaliar_configuracao(
     usar_multiview: bool,
     remover_hud: bool,
     temperatura: float,
+    priorizar_microestados: bool = False,
+    usar_ensemble_gps: bool = True,
 ) -> dict[str, float]:
     """Executa inferência em todas as amostras e calcula métricas Top-1, Top-3, Top-5 e latência.
 
@@ -99,6 +101,8 @@ def avaliar_configuracao(
             temperatura=temperatura,
             usar_multiview=usar_multiview,
             remover_hud=remover_hud,
+            priorizar_microestados=priorizar_microestados,
+            usar_ensemble_gps=usar_ensemble_gps,
         )
         soma_tempo += time.perf_counter() - t0
         total_validas += 1
@@ -159,6 +163,16 @@ def main() -> None:
         default=1.15,
         help="Temperatura aplicada ao softmax no cenário atual (padrão: 1.15)",
     )
+    parser.add_argument(
+        "--sem-ensemble",
+        action="store_true",
+        help="Desativa o ensemble GeoCLIP GPS (usa apenas StreetCLIP)",
+    )
+    parser.add_argument(
+        "--priorizar-microestados",
+        action="store_true",
+        help="Mantém peso total para microestados e ilhas raras (modo mapas comunitários)",
+    )
     args = parser.parse_args()
 
     amostras, avisos = coletar_amostras(args.pasta)
@@ -176,25 +190,29 @@ def main() -> None:
 
     from geolocalizador import GeolocalizadorStreetCLIP
 
-    geo = GeolocalizadorStreetCLIP()
+    geo = GeolocalizadorStreetCLIP(usar_ensemble_gps=not args.sem_ensemble)
     geo.carregar(callback_status=print)
 
     if args.comparar_baseline:
         base = avaliar_configuracao(
             geo=geo,
             amostras=amostras,
-            nome_cenario="Baseline Single-View",
+            nome_cenario="Baseline Single-View (sem ensemble)",
             usar_multiview=False,
             remover_hud=False,
             temperatura=1.0,
+            priorizar_microestados=True,
+            usar_ensemble_gps=False,
         )
         atual = avaliar_configuracao(
             geo=geo,
             amostras=amostras,
-            nome_cenario="Atual Multi-View",
+            nome_cenario="Atual Ensemble + Multi-View",
             usar_multiview=True,
             remover_hud=not args.sem_hud,
             temperatura=args.temperatura,
+            priorizar_microestados=args.priorizar_microestados,
+            usar_ensemble_gps=not args.sem_ensemble,
         )
         print(
             f"\nDelta Top-1: {atual['top1'] - base['top1']:+.1f} p.p. | "
@@ -206,10 +224,12 @@ def main() -> None:
     avaliar_configuracao(
         geo=geo,
         amostras=amostras,
-        nome_cenario="Multi-View",
+        nome_cenario="Atual Ensemble + Multi-View",
         usar_multiview=True,
         remover_hud=not args.sem_hud,
         temperatura=args.temperatura,
+        priorizar_microestados=args.priorizar_microestados,
+        usar_ensemble_gps=not args.sem_ensemble,
     )
 
 

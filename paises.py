@@ -398,6 +398,88 @@ ALIASES_PROMPT_CLIP: dict[str, list[str]] = {
     "British Indian Ocean Territory": ["Diego Garcia", "Chagos Archipelago"],
 }
 
+# Microestados, ilhas raras e territórios ultramarinos (controlados pelo botão ON/OFF na UI)
+MICROTERRITORIOS: frozenset[str] = frozenset({
+    "American Samoa",
+    "Andorra",
+    "Azores",
+    "Bermuda",
+    "British Indian Ocean Territory",
+    "Christmas Island",
+    "Cocos Islands",
+    "Curaçao",
+    "Falkland Islands",
+    "Faroe Islands",
+    "Gibraltar",
+    "Greenland",
+    "Guam",
+    "Isle of Man",
+    "Jersey",
+    "Liechtenstein",
+    "Macau",
+    "Madeira",
+    "Malta",
+    "Martinique",
+    "Monaco",
+    "Northern Mariana Islands",
+    "Pitcairn Islands",
+    "Reunion",
+    "Saint Pierre and Miquelon",
+    "San Marino",
+    "São Tomé and Príncipe",
+    "South Georgia & Sandwich Islands",
+    "Svalbard",
+    "US Minor Outlying Islands",
+    "US Virgin Islands",
+})
+
+# Mapeamento inverso ISO-3166-1 alpha-2 -> nome oficial do GeoGuessr (para GeoCLIP / reverse_geocoder)
+ISO2_PARA_PAIS: dict[str, str] = {
+    code.upper(): pais
+    for pais, code in FLAGCDN_CODES.items()
+    if len(code) == 2
+}
+ISO2_PARA_PAIS["PS"] = "Israel & the West Bank"
+ISO2_PARA_PAIS["UK"] = "United Kingdom"
+
+
+def mapear_coordenada_para_pais(cc: str, admin1: str = "", lat: float = 0.0, lon: float = 0.0) -> str | None:
+    """Converte código ISO-2 e região (do reverse_geocoder) para um dos 139 territórios oficiais.
+
+    Trata subterritórios especiais presentes na lista do GeoGuessr como Alaska, Hawaii,
+    Azores, Madeira e Svalbard.
+
+    Args:
+        cc: Código ISO-3166-1 alpha-2 em maiúsculas ou minúsculas.
+        admin1: Nome da divisão administrativa principal retornada pelo geocoder.
+        lat: Latitude em graus decimais.
+        lon: Longitude em graus decimais.
+
+    Returns:
+        Nome oficial presente em `PAISES_GEOGUESSR`, ou None se fora da lista.
+    """
+    codigo = (cc or "").strip().upper()
+    reg = (admin1 or "").strip().lower()
+
+    if codigo == "US":
+        if "alaska" in reg or lat >= 51.0 and lon <= -130.0:
+            return "Alaska"
+        if "hawaii" in reg or (18.5 <= lat <= 23.0 and -161.0 <= lon <= -154.0):
+            return "Hawaii"
+        return "United States of America"
+
+    if codigo == "PT":
+        if "azores" in reg or "acores" in reg or "açores" in reg or lon <= -24.0:
+            return "Azores"
+        if "madeira" in reg or (32.0 <= lat <= 33.5 and -17.5 <= lon <= -16.0):
+            return "Madeira"
+        return "Portugal"
+
+    if codigo == "NO" and lat >= 74.0:
+        return "Svalbard"
+
+    return ISO2_PARA_PAIS.get(codigo)
+
 
 def slug_pais(nome: str) -> str:
     """Converte o nome de um país para um identificador ASCII seguro para arquivos.

@@ -20,6 +20,7 @@ metas.db
 *.sqlite3
 imagens/
 assets/bandeiras/
+assets/quadtree_10_1000.csv
 
 # ==========================================
 # Índices e caches de modelos (gerados automaticamente)

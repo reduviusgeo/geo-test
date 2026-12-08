@@ -21,11 +21,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from modelos import MetaRanqueada, PrevisaoPais, ResultadoAnalise
+from modelos import MetaRanqueada, PrevisaoPais, PrevisaoSubdivisao, ResultadoAnalise
 from paises import PAISES_GEOGUESSR, slug_pais
 from ui.componentes import (
     PASTA_BANDEIRAS,
     AreaImagemCarregada,
+    BotaoMicroestadosToggle,
     BotaoTemaToggle,
     CardMetaResultado,
     CardPaisResultado,
@@ -62,6 +63,7 @@ class JanelaPrincipal(QMainWindow):
         self.setMinimumSize(940, 680)
 
         self.tema_escuro = True
+        self.priorizar_microestados = False
         self.tela_ativa = "principal"
         self.caminho_imagem_atual: str | None = None
         self._arquivo_temp_paste: str | None = None
@@ -211,6 +213,10 @@ class JanelaPrincipal(QMainWindow):
         self.btn_sb_tema.toggled.connect(self._alternar_tema)
         sb_layout.addWidget(self.btn_sb_tema)
 
+        self.btn_sb_microestados = BotaoMicroestadosToggle()
+        self.btn_sb_microestados.toggled.connect(self._alternar_microestados)
+        sb_layout.addWidget(self.btn_sb_microestados)
+
         sb_layout.addStretch()
 
         self.lbl_status_sb = QLabel("Pronto. Use Ctrl+V ou Carregar Imagem.")
@@ -271,6 +277,20 @@ class JanelaPrincipal(QMainWindow):
         barra_meio.addWidget(self.btn_iniciar_meio)
 
         layout.addLayout(barra_meio)
+
+        barra_subdiv = QHBoxLayout()
+        barra_subdiv.setContentsMargins(2, 0, 2, 2)
+        barra_subdiv.setSpacing(10)
+
+        self.lbl_subdiv_prefixo = QLabel("Subdivisão provável:")
+        barra_subdiv.addWidget(self.lbl_subdiv_prefixo)
+
+        self.lbl_subdiv_resultado = QLabel("—")
+        self.lbl_subdiv_resultado.setWordWrap(True)
+        self.lbl_subdiv_resultado.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        barra_subdiv.addWidget(self.lbl_subdiv_resultado, 1)
+
+        layout.addLayout(barra_subdiv)
 
         carrossel_box = QHBoxLayout()
         carrossel_box.setContentsMargins(0, 0, 0, 0)
@@ -458,6 +478,11 @@ class JanelaPrincipal(QMainWindow):
         self.tema_escuro = bool(escuro)
         self._aplicar_tema()
 
+    def _alternar_microestados(self, ativado: bool) -> None:
+        self.priorizar_microestados = bool(ativado)
+        estado = "ON (mapas comunitários)" if self.priorizar_microestados else "OFF (mapas padrão)"
+        self.lbl_status_sb.setText(f"Priorização de microestados: {estado}.")
+
     def _aplicar_tema(self) -> None:
         p = obter_paleta(self.tema_escuro)
 
@@ -481,6 +506,12 @@ class JanelaPrincipal(QMainWindow):
         )
         self.lbl_pais_resultado.setStyleSheet(
             f"QLabel {{ background: transparent; color: {p['text']}; font-size: 14px; }}"
+        )
+        self.lbl_subdiv_prefixo.setStyleSheet(
+            f"QLabel {{ background: transparent; color: {p['text_muted']}; font-size: 13px; font-weight: 700; }}"
+        )
+        self.lbl_subdiv_resultado.setStyleSheet(
+            f"QLabel {{ background: transparent; color: {p['text']}; font-size: 13px; }}"
         )
         self.lbl_metas_titulo.setStyleSheet(
             f"QLabel {{ background: transparent; color: {p['text']}; font-size: 14px; font-weight: 700; }}"
@@ -514,6 +545,7 @@ class JanelaPrincipal(QMainWindow):
 
         self._atualizar_destaque_sidebar()
         self.btn_sb_tema.update()
+        self.btn_sb_microestados.definir_tema_escuro(self.tema_escuro)
 
     def _aplicar_tema_cards(self) -> None:
         p = obter_paleta(self.tema_escuro)
@@ -557,6 +589,7 @@ class JanelaPrincipal(QMainWindow):
         self.btn_fullscreen.setEnabled(True)
         self.btn_iniciar_meio.setEnabled(True)
         self.lbl_pais_resultado.setText("—  (clique em \"Iniciar Leitura\")")
+        self.lbl_subdiv_resultado.setText("—")
         self._popular_cards_vazios()
         self._limpar_cards_meta(
             "Clique em \"Iniciar Leitura\" para identificar o local e listar metas correspondentes."
@@ -587,9 +620,14 @@ class JanelaPrincipal(QMainWindow):
 
         self._definir_ocupado(True, "Iniciando leitura...")
         self.lbl_pais_resultado.setText("Analisando...")
+        self.lbl_subdiv_resultado.setText("Analisando...")
         self._limpar_cards_meta("Identificando local mais provável e buscando metas correspondentes...")
 
-        self.worker = WorkerAnalise(self.motor, self.caminho_imagem_atual)
+        self.worker = WorkerAnalise(
+            self.motor,
+            self.caminho_imagem_atual,
+            priorizar_microestados=self.priorizar_microestados,
+        )
         self.worker.status_atualizado.connect(self.lbl_status_sb.setText)
         self.worker.concluido.connect(self._ao_concluir_leitura)
         self.worker.erro.connect(self._ao_erro_leitura)
@@ -615,6 +653,17 @@ class JanelaPrincipal(QMainWindow):
         else:
             self.lbl_pais_resultado.setText("Nenhum país identificado")
             self._popular_cards_vazios()
+
+        subdivisoes: list[PrevisaoSubdivisao] = resultado.subdivisoes
+        if subdivisoes:
+            sub_txt = "   |   ".join(
+                f"{sub.subdivisao} ({sub.confianca_pct:.1f}%)" for sub in subdivisoes[:4]
+            )
+            self.lbl_subdiv_resultado.setText(sub_txt)
+        elif paises:
+            self.lbl_subdiv_resultado.setText(f"— (sem subdivisões principais mapeadas para {paises[0].pais})")
+        else:
+            self.lbl_subdiv_resultado.setText("—")
 
         self._preencher_metas_resultado(resultado.metas, resultado.sem_metas_no_banco, resultado.paises_alvo_metas)
         self._aplicar_tema_cards()
@@ -647,6 +696,7 @@ class JanelaPrincipal(QMainWindow):
     def _ao_erro_leitura(self, msg: str) -> None:
         self._definir_ocupado(False, "Erro na leitura.")
         self.lbl_pais_resultado.setText("Erro durante a análise.")
+        self.lbl_subdiv_resultado.setText("—")
         self._limpar_cards_meta("Não foi possível analisar os metas desta imagem.")
         QMessageBox.critical(self, "Erro na leitura", msg)
 

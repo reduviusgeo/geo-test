@@ -89,7 +89,12 @@ class MotorGeoMeta:
         self.geolocalizador = GeolocalizadorStreetCLIP()
         self.processor = None
         self.model = None
-        self.device: torch.device = selecionar_dispositivo()
+        # Em GPUs de 4 GB (ex.: GTX 1650), mantém SigLIP na CPU para preservar VRAM para o Ensemble
+        dev = selecionar_dispositivo()
+        if dev.type == "cuda" and torch.cuda.get_device_properties(0).total_memory < 5 * (1024**3):
+            self.device = torch.device("cpu")
+        else:
+            self.device = dev
         self.dtype: torch.dtype = torch.float16 if self.device.type == "cuda" else torch.float32
         self.ids: np.ndarray | None = None
         self.emb_texto: np.ndarray | None = None
@@ -214,6 +219,7 @@ class MotorGeoMeta:
         usar_vlm: bool = False,
         usar_multiview: bool = True,
         remover_hud: bool = True,
+        priorizar_microestados: bool = False,
         callback_status: Callable[[str], None] | None = None,
     ) -> ResultadoAnalise:
         """Executa o pipeline completo de identificação de país e busca de metas.
@@ -241,13 +247,15 @@ class MotorGeoMeta:
             img = arquivo_img.convert("RGB")
 
         if callback_status:
-            callback_status("Identificando país entre os 139 territórios (StreetCLIP)...")
+            callback_status("Identificando país e subdivisão (StreetCLIP + OSV-5M + GeoCLIP)...")
 
-        paises_streetclip = self.geolocalizador.prever_paises(
+        paises_streetclip, subdivisoes = self.geolocalizador.prever_localizacao(
             img,
             top_n=5,
+            top_n_subdivisoes=4,
             usar_multiview=usar_multiview,
             remover_hud=remover_hud,
+            priorizar_microestados=priorizar_microestados,
         )
 
         paises_alvo = self._selecionar_paises_alvo(paises_streetclip)
@@ -268,6 +276,7 @@ class MotorGeoMeta:
             )
             return ResultadoAnalise(
                 paises=paises_streetclip,
+                subdivisoes=subdivisoes,
                 paises_alvo_metas=paises_alvo,
                 sem_metas_no_banco=True,
                 analise_vlm=aviso,
@@ -316,6 +325,7 @@ class MotorGeoMeta:
 
         return ResultadoAnalise(
             paises=paises_streetclip,
+            subdivisoes=subdivisoes,
             paises_alvo_metas=paises_alvo,
             metas=metas_finais,
             metas_descartadas=metas_descartadas,

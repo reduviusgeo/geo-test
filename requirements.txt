@@ -1,6 +1,9 @@
 PySide6
 torch
+torchvision
 transformers
+geoclip
+reverse_geocoder
 pillow
 numpy
 requests

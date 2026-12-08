@@ -496,3 +496,62 @@ class BotaoTemaToggle(QPushButton):
         painter.setBrush(QColor("#ffffff"))
         painter.drawEllipse(knob_x, knob_y, knob_d, knob_d)
         painter.end()
+
+
+class BotaoMicroestadosToggle(QPushButton):
+    """Botão deslizante ON/OFF para ligar/desligar a priorização de microestados e ilhas raras."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setChecked(False)  # OFF por padrão: reduz falsos positivos em mapas normais
+        self._tema_escuro = True
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(42)
+        self.setToolTip(
+            "ON: mantém peso total para microestados e ilhas raras (ideal para mapas comunitários).\n"
+            "OFF: reduz falsos positivos de microestados/ilhas raras (ideal para mapas padrão)."
+        )
+
+    def definir_tema_escuro(self, escuro: bool) -> None:
+        self._tema_escuro = bool(escuro)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        ativo = self.isChecked()
+        p = obter_paleta(self._tema_escuro)
+
+        rect = self.rect().adjusted(2, 2, -2, -2)
+        bg_color = QColor(p["surface_hover"] if self.underMouse() else "transparent")
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(bg_color)
+        painter.drawRoundedRect(rect, 10, 10)
+
+        painter.setPen(QColor(p["text"]))
+        font = QFont(self.font())
+        font.setPointSize(10)
+        painter.setFont(font)
+        painter.drawText(
+            rect.adjusted(14, 0, -56, 0),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            "Microestados",
+        )
+
+        sw_w, sw_h = 38, 20
+        sw_x = rect.right() - sw_w - 10
+        sw_y = rect.center().y() - sw_h // 2
+
+        track_color = QColor("#3b82f6") if ativo else QColor("#9ca3af")
+        painter.setBrush(track_color)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(sw_x, sw_y, sw_w, sw_h, sw_h / 2, sw_h / 2)
+
+        knob_d = 14
+        knob_x = sw_x + sw_w - knob_d - 3 if ativo else sw_x + 3
+        knob_y = sw_y + 3
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawEllipse(knob_x, knob_y, knob_d, knob_d)
+        painter.end()

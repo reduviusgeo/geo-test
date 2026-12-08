@@ -20,16 +20,18 @@ class WorkerAnalise(QThread):
     concluido = Signal(dict)
     erro = Signal(str)
 
-    def __init__(self, motor: Any, caminho_imagem: str) -> None:
+    def __init__(self, motor: Any, caminho_imagem: str, priorizar_microestados: bool = False) -> None:
         """Inicializa o worker com a instância opcional do motor e o arquivo alvo.
 
         Args:
             motor: Instância reutilizável de `MotorGeoMeta` ou None para criação sob demanda.
             caminho_imagem: Caminho do arquivo de imagem a ser analisado.
+            priorizar_microestados: Quando True, mantém peso igual para microestados e ilhas raras.
         """
         super().__init__()
         self.motor = motor
         self.caminho_imagem = caminho_imagem
+        self.priorizar_microestados = priorizar_microestados
 
     def run(self) -> None:
         """Executa o carregamento preguiçoso do motor híbrido e analisa a imagem offline."""
@@ -48,6 +50,7 @@ class WorkerAnalise(QThread):
                 self.caminho_imagem,
                 top_k=8,
                 usar_vlm=False,
+                priorizar_microestados=self.priorizar_microestados,
                 callback_status=self.status_atualizado.emit,
             )
             resultado.tempo_s = round(time.time() - t0, 1)

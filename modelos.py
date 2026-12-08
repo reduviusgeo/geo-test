@@ -14,6 +14,21 @@ class PrevisaoPais:
     confianca_pct: float
 
 
+@dataclass(frozen=True)
+class PrevisaoSubdivisao:
+    """Representa uma previsão de subdivisão (estado, província, oblast, kraj, etc.).
+
+    Attributes:
+        subdivisao: Nome da subdivisão administrativa de 1º nível.
+        pais: Nome oficial do país a que pertence a subdivisão.
+        confianca_pct: Probabilidade relativa dentro do país previsto (0.1 a 99.9).
+    """
+
+    subdivisao: str
+    pais: str
+    confianca_pct: float
+
+
 @dataclass
 class Meta:
     """Representa uma pista visual (meta) cadastrada no banco local.
@@ -99,6 +114,7 @@ class ResultadoAnalise:
     """
 
     paises: list[PrevisaoPais] = field(default_factory=list)
+    subdivisoes: list[PrevisaoSubdivisao] = field(default_factory=list)
     paises_alvo_metas: list[str] = field(default_factory=list)
     metas: list[MetaRanqueada] = field(default_factory=list)
     metas_descartadas: list[MetaRanqueada] = field(default_factory=list)
